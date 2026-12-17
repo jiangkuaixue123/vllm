@@ -341,7 +341,7 @@ An attacker who can reach the vLLM HTTP server can:
 
 [RL training](../training/README.md) with a vLLM HTTP server is the exception: it requires `VLLM_SERVER_DEV_MODE=1`. In that case, do not expose the server port beyond the trainer and its trusted private network. Do not reuse the same server to serve untrusted clients.
 
-Similarly, never enable profiler endpoints in production.
+Similarly, never enable profiler endpoints in production, and keep `VLLM_ENABLE_LIVE_RUNTIME=0` (its default) in production deployments: enabling `VLLM_ENABLE_LIVE_RUNTIME=1` activates opt-in [live runtime worker RPC binding](../design/live_runtime_plugins.md) for `vllm.general_plugins`.
 
 **Be cautious with `--enable-tokenizer-info-endpoint`:** Only enable the `/tokenizer_info` endpoint if you need to expose tokenizer configuration information. This endpoint reveals chat templates and tokenizer settings that may contain sensitive implementation details or prompt engineering strategies.
 
