@@ -994,6 +994,161 @@ def test_eonly_vit_cudagraph_outputs(
         print(f"E-only {model_id}: {results}")
 
 
+def _encoder_snapshot(worker, batches):
+    import torch
+
+    manager = worker.model_runner.model_state.encoder_runner.cudagraph_manager
+    if not manager.is_captured():
+        assert manager.get_cumulative_stats()["num_budgets"] == 0
+        return None
+    before = manager.get_cumulative_stats()
+    outputs = []
+    with torch.inference_mode():
+        for batch in batches:
+            kwargs = {k: v.to(manager.device) for k, v in batch.items()}
+            outputs.extend(x.cpu() for x in manager.execute(kwargs))
+    after = manager.get_cumulative_stats()
+    assert after["num_budgets"] == 2
+    assert after["graph_hits"] - before["graph_hits"] == 3
+    assert after["graph_misses"] - before["graph_misses"] == 1
+    return outputs
+
+
+@pytest.mark.core_model
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA graphs")
+def test_encoder_reload_rebuilds_graphs_and_eager_fallback(
+    vllm_runner, monkeypatch, tmp_path
+):
+    """Replay both budgets and an oversized image after swap and rollback."""
+    import torch
+    from PIL import Image
+    from transformers import AutoProcessor
+
+    monkeypatch.setenv("VLLM_ENABLE_LIVE_RUNTIME", "1")
+    monkeypatch.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+    model = MODEL_CONFIGS["qwen3_5"].model
+    with vllm_runner(
+        model,
+        mm_encoder_only=True,
+        enable_prefix_caching=False,
+        enable_chunked_prefill=True,
+        max_model_len=2048,
+        limit_mm_per_prompt={"image": 2, "video": 0},
+        max_num_seqs=2,
+        compilation_config={
+            "mode": 0,
+            "cudagraph_mode": "NONE",
+            "cudagraph_mm_encoder": True,
+            "encoder_cudagraph_token_budgets": [64, 176],
+            "encoder_cudagraph_max_vision_items_per_batch": 2,
+        },
+    ) as runner:
+        llm = runner.llm
+        processor = AutoProcessor.from_pretrained(model)
+        mm = llm.llm_engine.vllm_config.model_config.get_multimodal_config()
+        images = [
+            Image.new("RGB", size, "red")
+            for size in [(256, 256), (384, 256), (448, 448)]
+        ]
+        batches = [
+            dict(
+                processor.image_processor(
+                    images=batch,
+                    return_tensors="pt",
+                    **mm.merge_mm_processor_kwargs({}),
+                )
+            )
+            for batch in [images[:1], images[:2], images[2:]]
+        ]
+
+        def snapshot():
+            return llm.collective_rpc(partial(_encoder_snapshot, batches=batches))[0]
+
+        original = snapshot()
+        llm.collective_rpc("release_cuda_graphs")
+        assert snapshot() is None
+        llm.collective_rpc("recapture_cuda_graphs")
+        torch.testing.assert_close(snapshot(), original, rtol=0, atol=0)
+
+        from vllm.plugins.builtin_live_reload import reload_encoder_on_engine
+
+        reload = partial(reload_encoder_on_engine, llm, target="visual")
+        patch = tmp_path / "encoder.py"
+        patch.write_text(
+            "def make_forward(original):\n"
+            "    return lambda *a, **kw: -original(*a, **kw)\n"
+        )
+        reload(path=patch)
+        expected = [-x for x in original]
+        torch.testing.assert_close(snapshot(), expected, rtol=0, atol=0)
+        # Fail during warmup of the second (smaller) graph.
+        patch.write_text(
+            "def make_forward(original):\n"
+            "    def forward(x, *a, **kw):\n"
+            "        if x.shape[0] == 64 * 4:\n"
+            "            raise RuntimeError('small budget failed')\n"
+            "        return original(x, *a, **kw)\n"
+            "    return forward\n"
+        )
+        with pytest.raises(RuntimeError, match="small budget failed"):
+            reload(path=patch)
+        torch.testing.assert_close(snapshot(), expected, rtol=0, atol=0)
+        reload(path=None)
+        torch.testing.assert_close(snapshot(), original, rtol=0, atol=0)
+
+
+@pytest.mark.core_model
+@pytest.mark.asyncio
+async def test_encoder_reload_invalidates_cached_image_prefix(monkeypatch, tmp_path):
+    """A dry run keeps a warm prefix. Swapping an eager tower invalidates it."""
+    from PIL import Image
+
+    from vllm import SamplingParams
+    from vllm.engine.arg_utils import AsyncEngineArgs
+    from vllm.plugins.builtin_live_reload import reload_encoder_on_async_engine
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    monkeypatch.setenv("VLLM_ENABLE_LIVE_RUNTIME", "1")
+    config = MODEL_CONFIGS["qwen3_5"]
+    assert config.image_prompt is not None
+    engine = AsyncLLM.from_engine_args(
+        AsyncEngineArgs(
+            model=config.model,
+            enforce_eager=True,
+            max_model_len=2048,
+            max_num_seqs=1,
+            enable_prefix_caching=True,
+            limit_mm_per_prompt={"image": 1, "video": 0},
+        )
+    )
+    prompt = {
+        "prompt": config.image_prompt + " color" * 1024,
+        "multi_modal_data": {"image": Image.new("RGB", (448, 448), "red")},
+    }
+
+    async def cached(request_id):
+        params = SamplingParams(max_tokens=1, temperature=0)
+        async for result in engine.generate(prompt, params, request_id):
+            if result.finished:
+                return result.num_cached_tokens
+
+    try:
+        patch = tmp_path / "merger.py"
+        patch.write_text("def make_forward(f): return lambda x: -f(x)\n")
+        reload = partial(reload_encoder_on_async_engine, engine, path=patch)
+        assert await cached("cold") == 0
+        with pytest.raises(ValueError, match="encoder tower"):
+            await reload(target="language_model")
+        plan = await reload(target="visual.merger", dry_run=True)
+        assert plan[0]["graphs"] == {}
+        assert await cached("warm") > 0
+        await reload(target="visual.merger")
+        assert not await engine.is_paused()
+        assert await cached("updated") == 0
+    finally:
+        engine.shutdown()
+
+
 def _check_nemotron_vl_encoder_outputs(worker, batches):
     """Compare replay with eager per image, retaining outputs across replays."""
     import torch

@@ -72,13 +72,21 @@ class EncoderRunner:
         from vllm.distributed.parallel_state import graph_capture
         from vllm.platforms import current_platform
 
-        with graph_capture(device=self.device):
-            manager.capture(graph_pool=current_platform.graph_pool_handle())
-            torch.accelerator.synchronize()
+        # Budgets share buffers. Never mix graphs from different captures.
+        self.clear()
+        try:
+            with graph_capture(device=self.device):
+                manager.capture(graph_pool=current_platform.graph_pool_handle())
+                torch.accelerator.synchronize()
+        except Exception:
+            self.clear()
+            raise
 
     def clear(self) -> None:
-        if self.cudagraph_manager is not None:
-            self.cudagraph_manager.clear()
+        manager = self.cudagraph_manager
+        if manager is not None and manager.is_captured():
+            torch.accelerator.synchronize()
+            manager.clear()
 
     def prepare_mm_inputs(
         self, scheduled_encoder_inputs: dict[str, list[int]]
