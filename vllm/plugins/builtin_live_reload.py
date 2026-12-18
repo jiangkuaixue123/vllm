@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Opt-in built-in live-reload worker plugin for V1 workers.
 
-Registers three worker RPCs via `vllm.plugins.live_runtime.register_worker_rpc`
+Registers worker RPCs via `vllm.plugins.live_runtime.register_worker_rpc`
 when `VLLM_ENABLE_LIVE_RUNTIME=1` is set (without overriding any RPC name
 already registered by an external `vllm.general_plugins` package):
 
 - `hot_reload_forward(path=..., sha256=...)`
 - `restore_forward()`
+- `reload_encoder(target=..., path=..., sha256=..., dry_run=...)`
 - `reset_runtime_state(seed=None, empty_cache=True)`
 
 Also provides sync (`*_on_engine` for `LLM` / `LLMEngine`) and async
@@ -184,6 +185,9 @@ class _ForwardSlot:
 _FORWARD_SLOTS: weakref.WeakKeyDictionary[Any, _ForwardSlot] = (
     weakref.WeakKeyDictionary()
 )
+_ENCODER_SLOTS: weakref.WeakKeyDictionary[Any, dict[str, _ForwardSlot]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _require_enabled() -> None:
@@ -253,11 +257,8 @@ def _check_worker_idle(worker: Any) -> None:
     )
 
 
-def _check_reload_compatible(worker: Any) -> bool:
-    """Fail closed on PP/DP > 1, compiled Dynamo, or piecewise CUDA-graph modes.
-
-    Returns True iff full CUDA graph recapture is active and needed.
-    """
+def _check_reload_supported(worker: Any) -> None:
+    """Reject unsupported parallelism and compilation before loading code."""
     parallel_cfg = worker.parallel_config
     if parallel_cfg.pipeline_parallel_size > 1:
         raise RuntimeError(
@@ -282,6 +283,12 @@ def _check_reload_compatible(worker: Any) -> bool:
             "hot_reload_forward is incompatible with piecewise CUDA graphs "
             f"(cudagraph_mode={cg_mode!r}); disable piecewise capture."
         )
+
+
+def _check_reload_compatible(worker: Any) -> bool:
+    """Validate the decoder and determine whether it needs full recapture."""
+    _check_reload_supported(worker)
+    cg_mode = worker.vllm_config.compilation_config.cudagraph_mode
     if cg_mode is None or not cg_mode.has_full_cudagraphs():
         return False
     cg_mgr = worker.model_runner.__dict__.get("cudagraph_manager")
@@ -312,10 +319,7 @@ def _sha256_file(path: str | Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def _load_make_forward(
-    path: str, expected_sha256: str
-) -> tuple[str, Callable[[Callable[..., Any]], Callable[..., Any]]]:
-    global _LOAD_SEQ
+def _read_verified_source(path: str, expected_sha256: str) -> bytes:
     source_bytes = Path(path).read_bytes()
     actual_sha256 = hashlib.sha256(source_bytes).hexdigest()
     if actual_sha256 != expected_sha256:
@@ -323,6 +327,14 @@ def _load_make_forward(
             f"SHA-256 mismatch for {path!r}: expected {expected_sha256}, "
             f"got {actual_sha256}"
         )
+    return source_bytes
+
+
+def _load_make_forward(
+    path: str, expected_sha256: str
+) -> tuple[str, Callable[[Callable[..., Any]], Callable[..., Any]]]:
+    global _LOAD_SEQ
+    source_bytes = _read_verified_source(path, expected_sha256)
     _LOAD_SEQ += 1
     mod_name = f"_vllm_live_forward_{expected_sha256}_{_LOAD_SEQ}"
     module = types.ModuleType(mod_name)
@@ -545,12 +557,187 @@ def reset_runtime_state(
         return _error_payload(exc)
 
 
+def _encoder_target(worker: Any, target: str) -> nn.Module:
+    from vllm.model_executor.models.utils import StageMissingLayer
+    from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
+
+    _require_enabled()
+    _check_reload_supported(worker)
+    config = worker.vllm_config
+    if config.parallel_config.world_size != 1:
+        raise RuntimeError("Encoder reload requires a single worker.")
+    if config.ec_transfer_config is not None or config.kv_transfer_config is not None:
+        raise RuntimeError("Encoder reload does not support EC or KV transfer.")
+    state = worker.model_runner.model_state
+    if (
+        not state.supports_mm_inputs
+        or not state.encoder_runner.model._tower_model_names
+    ):
+        raise ValueError("This worker has no multimodal encoder.")
+    model = state.encoder_runner.model
+    if not any(
+        target == root or target.startswith(root + ".")
+        for root in model._tower_model_names
+    ):
+        raise ValueError(f"{target!r} is not in an encoder tower.")
+    module = dict(model.named_modules()).get(target)
+    if (
+        module is None
+        or isinstance(module, StageMissingLayer)
+        or type(module).forward is nn.Module.forward
+    ):
+        raise ValueError(f"Missing encoder module {target!r}.")
+    if config.compilation_config.compile_mm_encoder or has_compiled_submodule(model):
+        raise RuntimeError("Encoder reload does not support torch.compile.")
+    return module
+
+
+def _swap_encoder_forward(
+    worker: Any, module: nn.Module, forward: Callable, slot: _ForwardSlot
+) -> None:
+    from vllm.config import set_current_vllm_config
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.platforms import current_platform
+    from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+
+    runner = worker.model_runner
+    encoder = runner.model_state.encoder_runner
+    manager = encoder.cudagraph_manager
+    captured = manager is not None and manager.is_captured()
+    previous = module.forward
+    called = False
+    traced = False
+
+    def record_call(*args):
+        nonlocal called, traced
+        called = True
+        if captured and current_platform.is_current_stream_capturing():
+            traced = True
+
+    def layout(out: torch.Tensor):
+        return out.shape, out.dtype, out.device
+
+    def graph_layout():
+        return {
+            (path, key): layout(meta.output_buffer)
+            for path, graphs in manager.budget_graphs.items()
+            for key, meta in graphs.items()
+        }
+
+    def verify():
+        slot.boot_guard.verify()
+        if parameter_layout(encoder.model) != slot.boot_layout:
+            raise ProcessStateDriftError("Encoder reload changed the model layout.")
+
+    def probe():
+        outputs = encoder.execute_mm_encoder(inputs)
+        if not called or not outputs:
+            raise RuntimeError("Encoder probe did not reach the target module.")
+        if not all(torch.isfinite(out).all() for out in outputs):
+            raise RuntimeError("Non-finite encoder output.")
+        return [layout(out) for out in outputs]
+
+    def recapture():
+        with freeze_gc_for_cudagraph_capture():
+            encoder.capture()
+        if graph_layout() != previous_graphs:
+            raise RuntimeError("Encoder reload changed the captured output layout.")
+
+    with set_current_vllm_config(worker.vllm_config):
+        budget = MultiModalBudget(
+            worker.vllm_config, runner.mm_registry, enable_cache=False
+        )
+        inputs = budget.get_dummy_encoder_profile_inputs(max_items_per_batch=1)
+        verify()
+        previous_graphs = graph_layout() if captured else {}
+        encoder.clear()
+        try:
+            with module.register_forward_hook(record_call):
+                expected = probe()
+                module.forward = forward
+                called = False
+                if probe() != expected:
+                    raise RuntimeError("Encoder reload changed the embedding layout.")
+                if captured:
+                    recapture()
+                    if not traced:
+                        raise RuntimeError(
+                            "Encoder capture bypassed the target module."
+                        )
+            verify()
+        except Exception:
+            module.forward = previous
+            try:
+                if captured:
+                    recapture()
+                verify()
+            except Exception as exc:
+                slot.broken = True
+                raise RuntimeError(
+                    "Encoder rollback failed. Restart the worker."
+                ) from exc
+            raise
+
+
+@torch.inference_mode()
+def reload_encoder(
+    worker: Any, *, target: str, path: str | None, sha256: str, dry_run: bool
+) -> dict[str, Any]:
+    """Replace a tower module's forward or restore its original binding."""
+    mod_name = None
+    try:
+        module = _encoder_target(worker, target)
+        encoder = worker.model_runner.model_state.encoder_runner
+        manager = encoder.cudagraph_manager
+        slots = _ENCODER_SLOTS.get(worker, {})
+        if any(s.broken for s in slots.values()):
+            raise RuntimeError("Encoder rollback failed. Restart the worker.")
+        slot = slots.get(target)
+        plan = {
+            "ok": True,
+            "target": target,
+            "active": slot.active_sha256 if slot else None,
+            "graphs": manager.path_token_budgets
+            if manager is not None and manager.is_captured()
+            else {},
+        }
+        if dry_run or (path is None and slot is None):
+            if path is not None:
+                compile(_read_verified_source(path, sha256), path, "exec")
+            return plan
+        _check_worker_idle(worker)
+        if slot is None:
+            slot = _ForwardSlot(
+                module.forward, ProcessStateGuard(), parameter_layout(encoder.model)
+            )
+            _ENCODER_SLOTS.setdefault(worker, {})[target] = slot
+        forward = slot.original
+        if path is not None:
+            mod_name, make_forward = _load_make_forward(path, sha256)
+            forward = make_forward(slot.original)
+            if not callable(forward):
+                raise TypeError("make_forward must return a callable.")
+        _swap_encoder_forward(worker, module, forward, slot)
+        if slot.active_module_name is not None:
+            sys.modules.pop(slot.active_module_name, None)
+        slot.active_module_name = mod_name
+        slot.active_sha256 = sha256 if path is not None else None
+        if path is None:
+            del slots[target]
+        return {**plan, "active": slot.active_sha256}
+    except Exception as exc:
+        if mod_name is not None:
+            sys.modules.pop(mod_name, None)
+        return _error_payload(exc)
+
+
 def register_builtin_live_reload() -> None:
     """Register built-in live-reload worker RPCs without overriding existing ones."""
     existing = get_worker_rpcs()
     handlers: dict[str, Callable[..., Any]] = {
         "hot_reload_forward": hot_reload_forward,
         "restore_forward": restore_forward,
+        "reload_encoder": reload_encoder,
         "reset_runtime_state": reset_runtime_state,
     }
     for name, handler in handlers.items():
@@ -586,6 +773,72 @@ async def _reset_async_engine_caches(engine: Any) -> None:
     reset_mm = getattr(engine, "reset_mm_cache", None)
     if callable(reset_mm):
         await reset_mm()
+
+
+def _encoder_args(target: str, path: str | Path | None, sha256: str | None):
+    _require_enabled()
+    if path is None and sha256 is not None:
+        raise ValueError("Cannot supply a digest when restoring an encoder.")
+    if path is not None and sha256 is None:
+        sha256 = _sha256_file(path)
+    return {
+        "target": target,
+        "path": str(path) if path is not None else None,
+        "sha256": sha256 or "",
+    }
+
+
+def reload_encoder_on_engine(
+    engine: Any,
+    *,
+    target: str,
+    path: str | Path | None,
+    sha256: str | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Reload a tower forward on an idle LLM or LLMEngine. Pass None to restore."""
+    _require_sync_engine(engine)
+    args = _encoder_args(target, path, sha256)
+    core = getattr(engine, "llm_engine", engine)
+    if not dry_run and core.has_unfinished_requests():
+        raise RuntimeError("Drain all requests before reloading the encoder.")
+    plan = _raise_if_rank_failed(
+        engine.collective_rpc("reload_encoder", kwargs={**args, "dry_run": True})
+    )
+    if dry_run:
+        return plan
+    _reset_sync_engine_caches(engine)
+    engine.reset_encoder_cache()
+    return _raise_if_rank_failed(
+        engine.collective_rpc("reload_encoder", kwargs={**args, "dry_run": False})
+    )
+
+
+async def reload_encoder_on_async_engine(
+    engine: Any,
+    *,
+    target: str,
+    path: str | Path | None,
+    sha256: str | None = None,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate before draining AsyncLLM. Leave admission closed on failure."""
+    args = _encoder_args(target, path, sha256)
+    plan = _raise_if_rank_failed(
+        await engine.collective_rpc("reload_encoder", kwargs={**args, "dry_run": True})
+    )
+    if dry_run:
+        return plan
+    if await engine.is_paused():
+        raise RuntimeError("Encoder reload requires control of the admission pause.")
+    await engine.pause_generation(mode="wait", clear_cache=False)
+    await _reset_async_engine_caches(engine)
+    await engine.reset_encoder_cache()
+    result = _raise_if_rank_failed(
+        await engine.collective_rpc("reload_encoder", kwargs={**args, "dry_run": False})
+    )
+    await engine.resume_generation()
+    return result
 
 
 def hot_reload_forward_on_engine(

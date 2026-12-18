@@ -1131,6 +1131,9 @@ class Worker(WorkerBase):
         them. Generalized from the elastic-EP executor, which calls this.
         """
         runner = self.model_runner
+        state = getattr(runner, "model_state", None)
+        if state is not None and state.supports_mm_inputs:
+            state.encoder_runner.clear()
         manager = runner.cudagraph_manager
         if manager is not None:
             manager.release_graphs()
@@ -1174,6 +1177,13 @@ class Worker(WorkerBase):
 
     def recapture_cuda_graphs(self) -> None:
         """Warm eagerly and re-capture the graphs a `release_cuda_graphs` dropped."""
+        from vllm.v1.worker.mm_encoder_model_runner import MMEncoderModelRunner
+
+        if isinstance(self.model_runner, MMEncoderModelRunner):
+            # The encoder warms each budget itself and has no decoder KV state.
+            with set_current_vllm_config(self.vllm_config):
+                self.model_runner.capture_model()
+            return
         with preserve_serving_state(self.model_runner):
             self.model_runner._dummy_run(
                 self.model_runner.max_num_tokens,
